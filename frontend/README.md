@@ -58,11 +58,14 @@ Nhớ mở cổng trên tường lửa nếu cần, ví dụ `sudo ufw allow 676
      (khung nét đứt ghi nhãn khối `data-label`; chạy trong khung cách ly, không chạy script), **Mã nguồn** xem chuỗi gốc.
    - **Chỗ đã sửa**: từ cũ gạch đỏ, từ mới xanh, kèm cách sửa (`protonx`, `dict`, `replace`).
    - **Từ lạ**: từ không có trong từ điển, kèm ngữ cảnh.
-   - **Đầu vào**: file đã dùng, file bị bỏ qua, lý do bỏ lớp text PDF.
+   - **Đầu vào**: file đã dùng, file bị bỏ qua, lý do bỏ lớp text PDF; **loại văn bản** backend nhận ra (văn bản hành chính
+     theo Nghị định 30/2020 kèm tên loại như Quyết định, Công văn; văn bản của Đảng). Dòng tóm tắt trên cùng cũng ghi loại văn bản.
    - **Văn bản** (OCR và file Word `.docx`): bảng hiện đúng cấu trúc như bản gốc (ô gộp hàng / cột, hàng tiêu đề).
    - **Tải .txt**: tải văn bản về máy.
    - **Tải .docx** / **Tải .pdf** (OCR): backend dựng lại văn bản giống bản gốc nhất có thể: bảng (ô gộp), chữ in hoa,
-     đậm / nghiêng / gạch chân, căn giữa / phải, tiêu đề, danh sách; mỗi trang gốc một trang, A4, Times New Roman 13.
+     đậm / nghiêng / gạch chân, căn giữa / phải, tiêu đề, danh sách; mỗi trang gốc một trang, A4. Văn bản hành chính trình bày
+     theo thể thức Nghị định 30/2020 (Times New Roman, cỡ chữ từng phần, tiêu đề / chữ ký hai cột); văn bản khác theo phông và
+     cỡ chữ nhận được trên bản scan (không có thì Times New Roman 13).
    - **Tải .html** (OCR): tải kết quả giữ nguyên bảng; mở bằng Word rồi lưu thành `.docx` nếu cần.
 
 ## Thử API (kiểu Swagger)

@@ -146,3 +146,6 @@ th { color: var(--muted); font-weight: 600; }
 .raw-note { font-size: 12px; margin: 0 0 12px; }
 .raw-frame { width: 100%; min-height: 120px; border: 1px solid var(--muted); border-radius: 8px; background: #fff; display: block; }
 .page pre.raw-src { font: 12px/1.45 ui-monospace, Consolas, monospace; max-height: 600px; overflow: auto; }
+
+/* Ảnh cắt từ trang (con dấu, chữ ký) trong kết quả OCR */
+.page-html img { max-width: 100%; height: auto; vertical-align: middle; }

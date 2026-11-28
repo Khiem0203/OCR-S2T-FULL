@@ -30,6 +30,12 @@ const FIELD_LABELS = {
   dia_chi_co_so_in: "Địa chỉ cơ sở in", ngay_xac_nhan_dkxb: "Ngày xác nhận ĐKXB",
 };
 const SOURCES = { text_file: "file văn bản", pdf_text: "text PDF", ocr: "OCR" };
+// Loại tài liệu backend nhận ra (result.document); null / "khac" thì không hiện
+const DOC_TYPES = { van_ban_hanh_chinh: "Văn bản hành chính", van_ban_dang: "Văn bản của Đảng" };
+function docTypeLabel(doc) {
+  if (!doc || !DOC_TYPES[doc.type]) return "";
+  return DOC_TYPES[doc.type] + (doc.ten_loai ? `: ${doc.ten_loai}` : "");
+}
 const POLL_MS = 3000;
 const $ = (id) => document.getElementById(id);
 
@@ -318,7 +324,8 @@ async function openJob(job) {
   const speech = job.kind === "speech";
   $("vMeta").textContent = speech
     ? `${clock(res.duration)} · ${res.segment_count} đoạn · ${res.correction_total} chỗ sửa · ${(res.elapsed_ms / 1000).toFixed(1)} giây xử lý`
-    : `${res.page_count} trang · ${res.correction_total} chỗ sửa · ${(res.elapsed_ms / 1000).toFixed(1)} giây xử lý`;
+    : [`${res.page_count} trang`, docTypeLabel(res.document), `${res.correction_total} chỗ sửa`,
+      `${(res.elapsed_ms / 1000).toFixed(1)} giây xử lý`].filter(Boolean).join(" · ");
   $("vNotice").hidden = !res.notice;
   $("vNotice").textContent = res.notice || "";
   $("vChangeCount").textContent = res.changes.length;
@@ -549,6 +556,11 @@ function inputView(res, speech) {
   (info.pdf_text || []).forEach((p) => rows.push([`Text PDF: ${p.file}`,
     `${p.text_pages} trang lấy text, ${p.ocr_pages} trang OCR${p.reason ? " · " + p.reason : ""}`]));
   if (info.warning) rows.push(["Cảnh báo", info.warning]);
+  const doc = res.document;
+  if (!speech && doc) {
+    rows.push(["Loại văn bản", docTypeLabel(doc) || "Không phải văn bản hành chính"]);
+    if (doc.type !== "khac") rows.push(["Khi xuất Word / PDF", `Trình bày theo thể thức ${doc.standard || "văn bản của Đảng"} (Times New Roman, cỡ chữ từng phần theo quy định)`]);
+  }
   return el("table", {}, el("tbody", {}, rows.map(([k, v]) => el("tr", {}, el("th", {}, k), el("td", {}, v)))));
 }
 
