@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import json
 import os
 import unittest
@@ -99,7 +100,7 @@ class ChandraHtmlOnly(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         page = r.json()["pages"][0]
         self.assertEqual(page["chandra_raw"], raw)
-        self.assertEqual(page["html"], "<p>Xin chào</p>")
+        self.assertEqual(page["html"], '<p data-bbox="1 2 3 4">Xin chào</p>')   # vị trí khối giữ trong HTML
         out = "\n".join(logs.output)
         self.assertIn("[page 1] Chandra output, attempt 1/3", out)
         self.assertIn(raw, out)
@@ -141,7 +142,7 @@ class InlineFormatting(unittest.TestCase):
         from app.pipeline.layout import layout_html, parse_layout
 
         page = layout_html(parse_layout(self.HTML))
-        self.assertIn('<p style="text-align:center"><b>CỘNG HÒA XÃ HỘI</b><br><b><u>Độc lập</u></b></p>', page)
+        self.assertIn('<p style="text-align:center" data-label="page-header"><b>CỘNG HÒA XÃ HỘI</b><br><b><u>Độc lập</u></b></p>', page)
         self.assertIn('<p style="text-align:right"><i>Hà Nội, ngày 1</i></p>', page)
         self.assertIn("<h2>QUYẾT ĐỊNH</h2>", page)
         self.assertIn("<p><b>Điều 1.</b> Người đưoc giao 120 m<sup>2</sup></p>", page)
@@ -232,6 +233,29 @@ class Export(unittest.TestCase):
         self.assertIn("PHỤ LỤC", [p.text for p in doc.paragraphs])
         self.assertIn('w:type="page"', doc.element.xml)   # mỗi trang gốc một trang
 
+    def test_pdf_table_borders_are_continuous(self):
+        """MuPDF để khe giữa các ô bảng HTML (viền đứt đoạn): bảng có viền được tự dàn, các ô liền nhau chung cạnh."""
+        import pymupdf
+
+        from app.pipeline.export import export
+
+        rows = "".join(f"<tr><td>Hàng {i}</td><td>Giá trị {i}</td></tr>" for i in range(40))
+        html = '<table><tr><th rowspan="2">STT</th><th colspan="2">Kết quả</th></tr><tr><th>Đạt</th><th>Không</th></tr></table>'
+        pdf = pymupdf.open("pdf", export([html + "<table>" + rows + "</table>"], "pdf"))
+        page = pdf[0]
+        rects = [d["rect"] for d in page.get_drawings() if d.get("items") and d["items"][0][0] == "re"]
+        self.assertGreaterEqual(len(rects), 5)
+        stt = next(r for r in rects if page.get_textbox(r).strip() == "STT")
+        ket_qua = next(r for r in rects if page.get_textbox(r).strip() == "Kết quả")
+        dat = next(r for r in rects if page.get_textbox(r).strip() == "Đạt")
+        self.assertAlmostEqual(stt.x1, ket_qua.x0, delta=0.01)       # không khe giữa hai ô cạnh nhau
+        self.assertAlmostEqual(ket_qua.y1, dat.y0, delta=0.01)
+        self.assertAlmostEqual(stt.y1, dat.y1, delta=0.01)            # ô gộp 2 hàng cao bằng 2 hàng
+        text = "".join(p.get_text() for p in pdf)
+        for i in range(40):
+            self.assertIn(f"Giá trị {i}", text)                      # không ô nào mất chữ, bảng dài sang trang
+        self.assertGreater(pdf.page_count, 1)
+
     def test_export_pdf_has_one_page_per_source_page(self):
         import pymupdf
 
@@ -297,6 +321,45 @@ class Dictionaries(unittest.TestCase):
         self.assertEqual(unaccent("Đường"), "duong")
         self.assertIn("thực", LEX)
         self.assertNotIn("thưc", LEX)
+
+
+class EnglishDictionary(unittest.TestCase):
+    """Từ điển tiếng Anh (data/dictionaries/english/words.txt, mỗi dòng một từ, không có định nghĩa)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lex = Lexicon.from_dictionaries(str(ROOT / "data" / "dictionaries"), english="english")
+
+    def test_word_list_has_no_definitions(self):
+        path = ROOT / "data" / "dictionaries" / "english" / "words.txt"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertGreater(len(lines), 100_000)
+        self.assertTrue(all(line.isascii() and line.isalpha() and line.islower() for line in lines))
+        self.assertEqual(len(lines), len(set(lines)))
+        self.assertEqual(self.lex.sources["english"], len(lines))
+
+    def test_inflected_forms_are_english(self):
+        for w in ("document", "documents", "running", "stopped", "tables", "governments", "happily", "Server"):
+            self.assertTrue(self.lex.is_english(w), w)
+        self.assertFalse(self.lex.is_english("qwxzv"))
+        # Trùng âm tiết tiếng Việt khi bỏ dấu: vẫn là tiếng Việt thiếu dấu ("tren" -> "trên")
+        for w in ("tren", "the", "can", "dang", "nguoi"):
+            self.assertFalse(self.lex.is_english(w), w)
+        self.assertFalse(LEX.is_english("document"))                # không nạp từ điển tiếng Anh thì không nhận
+
+    def test_english_words_are_not_reported_or_corrected(self):
+        pages = [{"page": 1, "text": "Báo cáo documents trên server và tren qwxzv"}]
+        words, _ = find_unknown_words(pages, self.lex)
+        self.assertEqual({w["word"] for w in words}, {"tren", "qwxzv"})
+        checker = SpellChecker(self.lex, None, "dict", "off", 2000, [])
+        fixed, _ = run(checker.check("Gửi documents cho phòng kế hoạch"))
+        self.assertIn("documents", fixed)
+
+    def test_setting(self):
+        self.assertEqual(Settings().english_dictionary, "english")
+        base = {"CELERY_BROKER_URL": "memory://", "CELERY_RESULT_BACKEND": "cache+memory://"}
+        with mock.patch.dict(os.environ, {**base, "ENGLISH_DICTIONARY": ""}):
+            self.assertEqual(load_settings().english_dictionary, "")
 
 
 class DictionaryMode(unittest.TestCase):
@@ -1129,7 +1192,7 @@ class PdfText(unittest.TestCase):
         self.assertEqual(file_problem(["Quoc xqzt"], LEX, 0.9), "")
 
     def test_good_pages_skip_ocr_and_empty_pages_are_ocred(self):
-        mocks = Mocks("<p>Trang scan</p>", swap("x", "y"))
+        mocks = Mocks("<p>Trang quét sacn</p>", swap("x", "y"))   # "scan" là từ tiếng Anh nên không bị gửi sửa; dùng chữ lạ
         with make_client(mocks) as client:
             r = client.post("/api/ocr-fullpage/sync", headers=KEY, files={"file": ("a.pdf", make_pdf_pages(GOOD, ""), "application/pdf")})
         body = r.json()
@@ -1137,7 +1200,7 @@ class PdfText(unittest.TestCase):
         self.assertEqual(body["pages"][0]["text"], GOOD)
         self.assertEqual(len(mocks.chandra_requests), 1)
         # Text PDF là chữ gõ máy: chỉ trang OCR được gửi ProtonX
-        self.assertEqual(mocks.spellfix_requests, [{"texts": ["Trang scan"]}])
+        self.assertEqual(mocks.spellfix_requests, [{"texts": ["Trang quét sacn"]}])
         self.assertEqual(body["input"]["pdf_text"], [{"file": "a.pdf", "text_pages": 1, "ocr_pages": 1}])
 
     def test_unicode_error_on_one_page_sends_every_page_to_ocr(self):
@@ -1216,6 +1279,8 @@ class Database(unittest.TestCase):
         self.assertEqual(connect.call_args.kwargs["password"], "p")
         statements = [sql for sql, _ in conn.log]
         self.assertTrue(any(s.startswith("INSERT INTO fullpage_documents") for s in statements))
+        doc_params = next(params for sql, params in conn.log if sql.startswith("INSERT INTO fullpage_documents"))
+        self.assertEqual(len(doc_params), 12)   # thêm cột document (loại văn bản)
         words = [params for sql, params in conn.log if sql.startswith("INSERT INTO fullpage_unknown_words")]
         self.assertEqual(words[0][:2], ("rid", "qwxzv"))
         fixes = [params for sql, params in conn.log if sql.startswith("INSERT INTO fullpage_corrections")]
@@ -1258,7 +1323,9 @@ class DocumentsApi(unittest.TestCase):
     """API cho web: đọc tài liệu đã lưu từ DB (giả)."""
 
     CREATED = __import__("datetime").datetime(2026, 11, 3, 9, 30)
-    SUMMARY = ("rid-12345678", "42", "s3://b/a.pdf", 2, 1, 1, "Phát hiện 1 từ", {"mode": "ocr", "files": ["a.pdf"], "skipped": []}, CREATED)
+    DOCUMENT = {"type": "van_ban_hanh_chinh", "ten_loai": "Quyết định", "score": 14, "signals": ["quoc_hieu"]}
+    SUMMARY = ("rid-12345678", "42", "s3://b/a.pdf", 2, 1, 1, "Phát hiện 1 từ", {"mode": "ocr", "files": ["a.pdf"], "skipped": []},
+               DOCUMENT, CREATED)
     PAGES = [
         {"page": 1, "text": "Dòng đầu\nNgười được giao đất", "source": "chandra", "error": None,
          "corrections": [{"line": 2, "wrong": "đưoc", "right": "được", "by": "protonx"}]},
@@ -1290,6 +1357,7 @@ class DocumentsApi(unittest.TestCase):
         self.assertEqual(body["items"][0]["correction_count"], 1)
         self.assertEqual(body["items"][0]["created_at"], "2026-11-03T09:30:00")
         self.assertEqual(body["items"][0]["input"]["mode"], "ocr")
+        self.assertEqual(body["items"][0]["document"]["ten_loai"], "Quyết định")
 
     def test_document_overview_counts_per_page(self):
         with self.client(self.doc_answers()) as c:
@@ -1908,6 +1976,541 @@ class Config(unittest.TestCase):
         self.assertEqual(set(QUEUE_LOG_SUBDIR), set(QUEUES))
         self.assertEqual(set(WORKER_PRESETS), set(QUEUES))
         self.assertEqual({q.name for q in celery_app.conf.task_queues}, set(QUEUES))
+
+
+# Văn bản hành chính (NĐ 30/2020) và nhận diện phông
+
+QD_HTML = (
+    '<div data-bbox="60 40 420 110"><p>ỦY BAN NHÂN DÂN<br><b>HUYỆN ĐỨC THỌ</b></p></div>'
+    '<div data-bbox="440 40 960 110"><p><b>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</b><br><b>Độc lập - Tự do - Hạnh phúc</b></p></div>'
+    '<div data-bbox="60 120 420 140"><p>Số: 125/QĐ-UBND</p></div>'
+    '<div data-bbox="500 120 960 140"><p><i>Đức Thọ, ngày 12 tháng 3 năm 2024</i></p></div>'
+    '<div data-bbox="300 170 700 190"><h2>QUYẾT ĐỊNH</h2></div>'
+    '<div data-bbox="200 195 800 230"><p><b>Về việc phê duyệt kế hoạch năm 2024</b></p></div>'
+    '<div data-bbox="250 240 750 260"><p><b>CHỦ TỊCH ỦY BAN NHÂN DÂN HUYỆN ĐỨC THỌ</b></p></div>'
+    '<div data-bbox="60 270 960 330"><p>Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm 2015;</p>'
+    '<p>Thực hiện Công văn số 456/UBND-VP ngày 05/9/2023 của Ủy ban nhân dân tỉnh;</p></div>'
+    '<div data-bbox="60 370 960 450"><p><b>Điều 1.</b> Phê duyệt kế hoạch.</p></div>'
+    '<div data-bbox="60 700 960 900"><table><tr><td><b><i>Nơi nhận:</i></b><br>- Như Điều 3;<br>- Lưu: VT.</td>'
+    '<td><b>TM. ỦY BAN NHÂN DÂN<br>CHỦ TỊCH</b><br><b>Nguyễn Văn A</b></td></tr></table></div>'
+)
+
+CV_HTML = (
+    '<div data-bbox="40 30 960 160"><table><tr><td>UBND TỈNH HÀ TĨNH<br><b>SỞ NỘI VỤ</b><br>Số: 12/SNV-VP<br>'
+    'V/v báo cáo kết quả công tác năm 2023</td><td><b>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</b><br>'
+    '<b>Độc lập - Tự do - Hạnh phúc</b><br><i>Hà Tĩnh, ngày 5 tháng 1 năm 2024</i></td></tr></table></div>'
+    '<div data-bbox="200 200 800 220"><p>Kính gửi: Ủy ban nhân dân tỉnh Hà Tĩnh</p></div>'
+    '<div data-bbox="60 230 960 400"><p>Thực hiện chỉ đạo của Ủy ban nhân dân tỉnh, Sở Nội vụ báo cáo như sau.</p></div>'
+    '<div data-bbox="60 700 450 800"><p><b><i>Nơi nhận:</i></b><br>- Như trên;<br>- Lưu: VT.</p></div>'
+    '<div data-bbox="550 700 950 800"><p><b>KT. GIÁM ĐỐC<br>PHÓ GIÁM ĐỐC</b></p><p>(Đã ký)</p><p><b>Trần Thị B</b></p></div>'
+)
+
+
+def _roles_of(blocks):
+    """{chữ: vai trò} của mọi đoạn có vai trò."""
+    out = {}
+    for b in blocks:
+        units = []
+        if b["type"] == "text":
+            units = list(zip(b["lines"], b.get("roles") or [[]] * len(b["lines"])))
+        elif b["type"] == "table":
+            units = [(c["text"], c.get("roles") or []) for row in b["rows"] for c in row]
+        for text, roles in units:
+            for s, e, r in roles or []:
+                out[text[s:e]] = r
+    return out
+
+
+class OfficialDocuments(unittest.TestCase):
+    def test_decision_is_recognized_and_parts_get_roles(self):
+        from app.pipeline.layout import parse_layout
+        from app.pipeline.vbhc import classify
+
+        blocks = parse_layout(QD_HTML)
+        info = classify([blocks])
+        self.assertEqual(info["type"], "van_ban_hanh_chinh")
+        self.assertEqual(info["ten_loai"], "Quyết định")
+        self.assertEqual(info["standard"], "Nghị định 30/2020/NĐ-CP")
+        roles = _roles_of(blocks)
+        self.assertEqual(roles["ỦY BAN NHÂN DÂN"], "co_quan_chu_quan")   # không đậm, đứng trên cơ quan ban hành
+        self.assertEqual(roles["HUYỆN ĐỨC THỌ"], "co_quan")
+        self.assertEqual(roles["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM"], "quoc_hieu")
+        self.assertEqual(roles["Độc lập - Tự do - Hạnh phúc"], "tieu_ngu")
+        self.assertEqual(roles["Số: 125/QĐ-UBND"], "so_ky_hieu")
+        self.assertEqual(roles["Đức Thọ, ngày 12 tháng 3 năm 2024"], "dia_danh_ngay")
+        self.assertEqual(roles["QUYẾT ĐỊNH"], "ten_loai")
+        self.assertEqual(roles["Về việc phê duyệt kế hoạch năm 2024"], "trich_yeu")
+        self.assertEqual(roles["CHỦ TỊCH ỦY BAN NHÂN DÂN HUYỆN ĐỨC THỌ"], "tham_quyen")
+        self.assertEqual(roles["Nơi nhận:"], "noi_nhan_tieu_de")
+        self.assertEqual(roles["- Như Điều 3; - Lưu: VT."], "noi_nhan")
+        self.assertEqual(roles["TM. ỦY BAN NHÂN DÂN CHỦ TỊCH"], "chuc_vu_ky")
+        self.assertEqual(roles["Nguyễn Văn A"], "ho_ten_ky")
+        # "Công văn số 456/UBND-VP" giữa câu không phải số ký hiệu; nội dung không có vai trò
+        self.assertNotIn("Thực hiện Công văn số 456/UBND-VP ngày 05/9/2023 của Ủy ban nhân dân tỉnh;", roles)
+
+    def test_official_letter_in_a_header_table(self):
+        from app.pipeline.layout import parse_layout
+        from app.pipeline.vbhc import classify
+
+        blocks = parse_layout(CV_HTML)
+        info = classify([blocks])
+        self.assertEqual((info["type"], info["ten_loai"]), ("van_ban_hanh_chinh", "Công văn"))
+        roles = _roles_of(blocks)
+        self.assertEqual(roles["UBND TỈNH HÀ TĨNH"], "co_quan_chu_quan")
+        self.assertEqual(roles["SỞ NỘI VỤ"], "co_quan")
+        self.assertEqual(roles["V/v báo cáo kết quả công tác năm 2023"], "trich_yeu_cv")
+        self.assertEqual(roles["Hà Tĩnh, ngày 5 tháng 1 năm 2024"], "dia_danh_ngay")
+        self.assertEqual(roles["KT. GIÁM ĐỐC"], "chuc_vu_ky")
+        self.assertEqual(roles["PHÓ GIÁM ĐỐC"], "chuc_vu_ky")
+        self.assertEqual(roles["Trần Thị B"], "ho_ten_ky")
+        self.assertNotIn("(Đã ký)", roles)
+
+    def test_all_28_document_types(self):
+        from app.pipeline.layout import parse_layout
+        from app.pipeline.vbhc import TEN_LOAI, classify
+
+        self.assertEqual(len(TEN_LOAI), 28)
+        for name in TEN_LOAI:
+            html = (
+                '<p><b>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</b><br>Độc lập - Tự do - Hạnh phúc</p><p>Số: 1/XX-UB</p>'
+                f"<p><b>{name.upper()}</b></p><p>Về việc thử</p><p>Nội dung.</p>"
+            )
+            info = classify([parse_layout(html)])
+            self.assertEqual((info["type"], info["ten_loai"]), ("van_ban_hanh_chinh", name), name)
+
+    def test_party_document_and_ordinary_form(self):
+        from app.pipeline.layout import parse_layout
+        from app.pipeline.vbhc import classify
+
+        party = parse_layout(
+            '<div data-bbox="40 30 450 100"><p>ĐẢNG BỘ TỈNH HÀ TĨNH<br><b>HUYỆN ỦY ĐỨC THỌ</b><br>Số 12-NQ/HU</p></div>'
+            '<div data-bbox="500 30 960 100"><p><b>ĐẢNG CỘNG SẢN VIỆT NAM</b><br><i>Đức Thọ, ngày 2 tháng 2 năm 2024</i></p></div>'
+            '<h2>NGHỊ QUYẾT</h2><p>Hội nghị Ban Chấp hành Đảng bộ huyện đã họp và thống nhất các nội dung sau đây.</p>')
+        info = classify([party])
+        self.assertEqual((info["type"], info["ten_loai"]), ("van_ban_dang", "Nghị quyết"))
+        self.assertEqual(_roles_of(party)["ĐẢNG CỘNG SẢN VIỆT NAM"], "tieu_de_dang")
+        form = parse_layout("<h2>PHIẾU TIN</h2><table><tr><td>1. Tên kho lưu trữ:</td><td>Kho UBTU</td></tr></table>"
+                            "<p>Thực hiện Công văn số 456/UBND-VP ngày 05/9/2023</p>")
+        info = classify([form])
+        self.assertEqual(info["type"], "khac")
+        self.assertEqual(_roles_of(form), {})
+
+    def test_roles_bbox_font_and_size_survive_the_html(self):
+        from app.pipeline.layout import blocks_html, parse_layout
+
+        blocks = parse_layout('<div data-bbox="40 30 500 80"><p>UBND TỈNH A<br><b>SỞ B</b></p></div>')
+        self.assertEqual(blocks[0]["bbox"], [40, 30, 500, 80])
+        blocks[0].update(roles=[[[0, 11, "co_quan_chu_quan"]], [[0, 4, "co_quan"]]], font="arial", size=13)
+        html = blocks_html(blocks)
+        self.assertIn('data-role="co_quan"', html)
+        self.assertIn('data-font="arial"', html)
+        again = parse_layout(html)
+        self.assertEqual(again, blocks)
+        self.assertEqual(blocks_html(again), html)
+        # Giá trị lạ trong thuộc tính bị bỏ, không lọt vào HTML
+        bad = parse_layout('<p data-font="x\\" onload=1" data-size="999"><span data-role="A B">chữ</span></p>')
+        self.assertNotIn("font", bad[0])
+        self.assertNotIn("size", bad[0])
+        self.assertNotIn("roles", bad[0])
+
+    def test_finalize_reports_the_document_type(self):
+        from app.pipeline.layout import layout_text, parse_layout
+
+        layout = parse_layout(QD_HTML)
+        text = layout_text(layout)
+        page = {**flow.new_page(1), "layout": layout, "raw_text": text, "text": text}
+        result = flow.finalize([page], Settings(), 1)
+        self.assertEqual(result["document"]["ten_loai"], "Quyết định")
+        self.assertIn('data-role="quoc_hieu"', result["pages"][0]["html"])
+        off = flow.finalize([{**page, "layout": parse_layout(QD_HTML)}], Settings(vbhc_detect=False), 1)
+        self.assertIsNone(off["document"])
+        self.assertNotIn("data-role", off["pages"][0]["html"])
+
+    def test_docx_follows_decree_30(self):
+        import io
+
+        from docx import Document
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.shared import Pt
+
+        from app.pipeline.export import export
+
+        doc = Document(io.BytesIO(export([QD_HTML], "docx", "QĐ")))
+        header = doc.tables[0]
+        self.assertNotIn("Table Grid", str(header.style.name if header.style else ""))
+        self.assertIn('w:val="nil"', header._tbl.xml)             # bảng dàn trang không viền
+        left, right = header.cell(0, 0), header.cell(0, 1)
+        self.assertIn("HUYỆN ĐỨC THỌ", left.text)
+        qh = next(r for p in right.paragraphs for r in p.runs if r.text.startswith("CỘNG HÒA"))
+        self.assertTrue(qh.bold)
+        self.assertEqual(qh.font.size, Pt(13))
+        chu_quan = next(r for p in left.paragraphs for r in p.runs if r.text == "ỦY BAN NHÂN DÂN")
+        self.assertFalse(chu_quan.bold)
+        paras = {p.text: p for p in doc.paragraphs}
+        self.assertEqual(paras["QUYẾT ĐỊNH"].alignment, WD_ALIGN_PARAGRAPH.CENTER)
+        body = paras["Căn cứ Luật Tổ chức chính quyền địa phương ngày 19 tháng 6 năm 2015;"]
+        self.assertEqual(body.alignment, WD_ALIGN_PARAGRAPH.JUSTIFY)
+        self.assertIsNotNone(body.paragraph_format.first_line_indent)
+        footer = doc.tables[-1]
+        noi_nhan = [r for p in footer.cell(0, 0).paragraphs for r in p.runs if "Như Điều 3" in r.text]
+        self.assertEqual(noi_nhan[0].font.size, Pt(11))
+        sign = footer.cell(0, 1).paragraphs[0]
+        self.assertEqual(sign.text, "TM. ỦY BAN NHÂN DÂN\nCHỦ TỊCH\nNguyễn Văn A")
+
+    def test_pdf_follows_decree_30(self):
+        import pymupdf
+
+        from app.pipeline.export import export
+
+        pdf = pymupdf.open("pdf", export([CV_HTML], "pdf", "CV"))
+        spans = {s["text"].strip(): s for b in pdf[0].get_text("dict")["blocks"] for l in b.get("lines", [])
+                 for s in l["spans"]}
+        self.assertAlmostEqual(spans["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM"]["size"], 13, delta=0.1)
+        self.assertAlmostEqual(spans["- Như trên;"]["size"], 11, delta=0.1)
+        # Hai cột: quốc hiệu nằm bên phải tên cơ quan, cùng hàng
+        self.assertGreater(spans["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM"]["bbox"][0], spans["SỞ NỘI VỤ"]["bbox"][2])
+        self.assertLess(abs(spans["CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM"]["bbox"][1] - spans["UBND TỈNH HÀ TĨNH"]["bbox"][1]), 4)
+        self.assertGreater(spans["Trần Thị B"]["bbox"][0], spans["- Như trên;"]["bbox"][2])
+
+    def test_old_html_without_roles_is_recognized_when_exporting(self):
+        import pymupdf
+
+        from app.pipeline.export import export
+        from app.pipeline.layout import blocks_html, parse_layout
+
+        plain = blocks_html(parse_layout(QD_HTML))
+        self.assertNotIn("data-role", plain)
+        text = pymupdf.open("pdf", export([plain], "pdf")).load_page(0).get_text()
+        self.assertIn("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", text)
+        sizes = {s["text"].strip(): s["size"] for b in pymupdf.open("pdf", export([plain], "pdf")).load_page(0).get_text("dict")["blocks"]
+                 for l in b.get("lines", []) for s in l["spans"]}
+        self.assertAlmostEqual(sizes["QUYẾT ĐỊNH"], 14, delta=0.1)
+
+    def test_detected_font_is_used_for_other_documents(self):
+        import io
+
+        from docx import Document
+        from docx.shared import Pt
+
+        from app.pipeline.export import export
+
+        html = '<p data-font="arial" data-size="12">Bảng kê hàng hóa nhập kho</p><p data-font="vntime">Ghi chú cũ</p>'
+        doc = Document(io.BytesIO(export([html], "docx")))
+        first, second = doc.paragraphs[0].runs[0], doc.paragraphs[1].runs[0]
+        self.assertEqual(first.font.name, "Arial")
+        self.assertEqual(first.font.size, Pt(12))
+        self.assertIsNone(second.font.name)       # .VnTime dựng lại bằng Times New Roman (phông mặc định)
+
+
+class FontDetection(unittest.TestCase):
+    def _service(self, classes, probs_for):
+        import sys
+        import types
+
+        import torch
+        from PIL import Image
+
+        from app.pipeline.fonts import FontService
+
+        fake_common = types.ModuleType("fontdet.common")
+        fake_common.split_lines = lambda img: [Image.new("L", (300, 40))]
+        sys.modules.setdefault("fontdet", types.ModuleType("fontdet"))
+        sys.modules["fontdet.common"] = fake_common
+
+        class Det:
+            device = torch.device("cpu")
+
+            def __init__(self):
+                self.classes = classes
+
+            def block_patches(self, img):
+                return [img] * 3
+
+            def transform(self, img):
+                return torch.tensor([float(img.getpixel((0, 0)))])
+
+            def model(self, x):
+                return torch.stack([probs_for(v.item()) for v in x])
+
+        svc = FontService("", "x.pt")
+        svc._det = Det()
+        return svc
+
+    def tearDown(self):
+        import sys
+
+        sys.modules.pop("fontdet.common", None)
+
+    def test_blocks_get_family_and_size(self):
+        import torch
+        from PIL import Image
+
+        classes = ["arial__bold", "arial__regular", "times_new_roman__regular"]
+        # Ảnh trái (điểm ảnh 0) -> Arial (thường + đậm), ảnh phải (255) -> Times
+        logits = {0.0: torch.tensor([2.0, 2.0, 0.0]), 255.0: torch.tensor([-3.0, -3.0, 5.0])}
+        svc = self._service(classes, lambda v: logits[v])
+        img = Image.new("L", (1000, 1414), 255)
+        img.paste(0, (0, 0, 500, 1414))
+        blocks = [{"type": "text", "bbox": [10, 10, 400, 100]}, {"type": "text", "bbox": [600, 10, 990, 100]},
+                  {"type": "text"}]
+        svc.annotate(img, blocks)
+        self.assertEqual(blocks[0]["font"], "arial")          # tổng xác suất các kiểu của họ Arial
+        self.assertGreater(blocks[0]["font_confidence"], 0.8)
+        self.assertEqual(blocks[1]["font"], "times_new_roman")
+        self.assertNotIn("font", blocks[2])                    # không có bbox
+        # Dòng cao 40 px ở ảnh cao 1414 px (A4) -> khoảng 18 pt
+        self.assertAlmostEqual(blocks[0]["size"], 40 * 0.75 / (1414 / (297 / 25.4 * 72)) / 1.15, delta=0.5)
+
+    def test_low_confidence_keeps_no_font(self):
+        import torch
+        from PIL import Image
+
+        svc = self._service(["a__regular", "b__regular", "c__regular"], lambda v: torch.tensor([0.0, 0.0, 0.0]))
+        blocks = [{"type": "text", "bbox": [0, 0, 1000, 1000]}]
+        svc.annotate(Image.new("L", (200, 280), 255), blocks)
+        self.assertNotIn("font", blocks[0])                    # 1/3 < ngưỡng 0,5
+        self.assertAlmostEqual(blocks[0]["font_confidence"], 0.333, places=3)
+
+    def test_service_is_off_without_checkpoint(self):
+        from app.pipeline.fonts import display_name, get_font_service
+
+        self.assertIsNone(get_font_service(Settings()))
+        self.assertIsNone(get_font_service(Settings(font_detect_ckpt="/nonexistent/best.pt")))
+        self.assertEqual(display_name("vntimeh"), "Times New Roman")
+        self.assertEqual(display_name("courier_new"), "Courier New")
+        self.assertIsNone(display_name(None))
+
+    def test_settings_from_environment(self):
+        base = {"CELERY_BROKER_URL": "memory://", "CELERY_RESULT_BACKEND": "cache+memory://"}
+        env = {**base, "FONT_DETECT_CKPT": "/m/best.pt", "FONT_DETECTOR_DIR": "/m/font-detector",
+               "FONT_DETECT_MIN_CONFIDENCE": "0.7", "VBHC_DETECT": "false", "VBHC_BODY_SIZE": "13", "PDF_FONT_DIR": "/f"}
+        with mock.patch.dict(os.environ, env):
+            s = load_settings()
+        paths = [Path(x).as_posix() for x in (s.font_detect_ckpt, s.font_detector_dir, s.pdf_font_dir)]
+        for got, want in zip(paths, ("/m/best.pt", "/m/font-detector", "/f")):
+            self.assertTrue(got.endswith(want), got)
+        self.assertEqual((s.font_detect_min_confidence, s.vbhc_detect, s.vbhc_body_size), (0.7, False, 13.0))
+
+
+# Quyết định thật (H31.47.11.001.01.0240.001.pdf) - đầu ra Chandra, rút gọn danh sách
+H31_PAGE1 = (
+    '<div data-bbox="162 35 387 79" data-label="Page-Header"><p>ỦY BAN NHÂN DÂN<br/>TỈNH HƯNG YÊN</p></div>'
+    '<div data-bbox="427 37 903 80" data-label="Page-Header"><p>CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM<br/>Độc lập - Tự do - Hạnh phúc</p></div>'
+    '<div data-bbox="875 10 960 40" data-label="Page-Header"><p>01 01</p></div>'
+    '<div data-bbox="170 79 381 120" data-label="Text"><p>***<br/>Số: 708 /QĐ-UBND</p></div>'
+    '<div data-bbox="469 112 857 135" data-label="Text"><p>Hưng Yên, ngày 11 tháng 4 năm 2007</p></div>'
+    '<div data-bbox="442 159 611 184" data-label="Section-Header"><p><b>QUYẾT ĐỊNH</b></p></div>'
+    '<div data-bbox="221 183 840 223" data-label="Text"><p><b>Về việc phân bổ kinh phí xây dựng trụ sở làm việc cho một số<br/>'
+    'xã, phường, thị trấn năm 2007</b></p></div>'
+    '<div data-bbox="319 259 738 280" data-label="Section-Header"><p><b>ỦY BAN NHÂN DÂN TỈNH HƯNG YÊN</b></p></div>'
+    '<div data-bbox="161 284 904 377" data-label="Text"><p>Căn cứ Luật Tổ chức HĐND và UBND ngày 26/11/2003;<br/>'
+    'Căn cứ Quyết định số 2537/QĐ-UBND ngày 10/12/2006 của UBND tỉnh<br/>về việc giao chỉ tiêu kế hoạch nhà nước năm 2007;<br/>'
+    'Xét đề nghị của Giám đốc Sở Tài chính tại tờ trình số 219/TT/STC-NS<br/>ngày 22/3/2007,</p></div>'
+    '<div data-bbox="437 386 617 412" data-label="Section-Header"><p><b>QUYẾT ĐỊNH</b></p></div>'
+    '<div data-bbox="163 437 904 494" data-label="Text"><p><b>Điều 1:</b> Phân bổ kinh phí <b>10.000.000.000đ</b> (mười tỷ đồng) '
+    'hỗ trợ cho 20 (hai mươi) xã, phường, thị trấn xây dựng trụ sở làm việc như sau:</p></div>'
+    '<div data-bbox="282 507 740 883" data-label="List-Group"><table><tbody>'
+    '<tr><td>1.</td><td>Xã Văn Nhuệ,</td><td>huyện Ân Thi</td></tr>'
+    '<tr><td>2.</td><td>Xã Bình Kiều,</td><td>huyện Khoái Châu</td></tr></tbody></table></div>'
+)
+H31_PAGE2 = (
+    '<div data-bbox="164 79 917 121" data-label="Text"><p><b>Điều 2:</b> Chủ tịch UBND các huyện, thị xã chỉ đạo các xã '
+    'sử dụng kinh phí đúng mục đích.</p></div>'
+    '<div data-bbox="164 304 264 323" data-label="Section-Header"><p><u>Nơi nhận:</u></p></div>'
+    '<div data-bbox="164 321 395 420" data-label="List-Group"><ul><li>- Như điều 3</li><li>- Lãnh đạo Văn phòng</li>'
+    '<li>- Lưu VT, KTTH<sup>T</sup></li></ul></div>'
+    '<div data-bbox="560 257 900 316" data-label="Text"><p>TM. ỦY BAN NHÂN DÂN TỈNH<br/>KT. CHỦ TỊCH<br/>PHÓ CHỦ TỊCH</p></div>'
+    '<div data-bbox="588 302 760 426" data-label="Image"><img alt="Con dấu" data-bbox="588 302 760 426"/></div>'
+    '<div data-bbox="760 340 920 390" data-label="Text"><img alt="Chữ ký" data-bbox="760 340 920 390"/></div>'
+    '<div data-bbox="623 446 825 467" data-label="Caption"><p>Nguyễn Bạt Khách</p></div>'
+)
+
+
+class ScannedDecision(unittest.TestCase):
+    def result(self):
+        from app.pipeline.layout import layout_text, parse_layout
+
+        pages = []
+        for n, raw in enumerate((H31_PAGE1, H31_PAGE2), start=1):
+            layout = parse_layout(raw)
+            text = layout_text(layout)
+            pages.append({**flow.new_page(n), "layout": layout, "raw_text": text, "text": text})
+        return flow.finalize(pages, Settings(), 1)
+
+    def test_roles_on_a_real_decision(self):
+        result = self.result()
+        self.assertEqual((result["document"]["type"], result["document"]["ten_loai"]), ("van_ban_hanh_chinh", "Quyết định"))
+        p1, p2 = (p["html"] for p in result["pages"])
+        self.assertIn('data-label="list-group"', p1)
+        self.assertIn('<span data-role="tieu_de_noi_dung"><b>QUYẾT ĐỊNH</b></span>', p1)   # "QUYẾT ĐỊNH" trước các điều
+        self.assertIn('<span data-role="chuc_vu_ky">TM. ỦY BAN NHÂN DÂN TỈNH</span>', p2)  # cả dòng TM., không chỉ KT.
+        self.assertIn('<span data-role="ho_ten_ky">Nguyễn Bạt Khách</span>', p2)
+        self.assertIn('<span data-role="noi_nhan">- Như điều 3</span>', p2)
+
+    def test_docx_layout_of_a_real_decision(self):
+        import io
+
+        from docx import Document
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+        from app.pipeline.export import export
+
+        doc = Document(io.BytesIO(export([p["html"] for p in self.result()["pages"]], "docx")))
+        text = "\n".join(p.text for p in doc.paragraphs) + "\n".join(c.text for t in doc.tables for r in t.rows for c in r.cells)
+        self.assertNotIn("01 01", text)                                  # số tờ lưu trữ ở lề bị bỏ
+        paras = {p.text: p for p in doc.paragraphs}
+        # Dòng ngắt giữa câu được nối lại, mỗi "Căn cứ" / "Xét" một đoạn
+        self.assertIn("Căn cứ Quyết định số 2537/QĐ-UBND ngày 10/12/2006 của UBND tỉnh về việc giao chỉ tiêu kế hoạch nhà nước năm 2007;", paras)
+        self.assertIn("Xét đề nghị của Giám đốc Sở Tài chính tại tờ trình số 219/TT/STC-NS ngày 22/3/2007,", paras)
+        titles = [p for p in doc.paragraphs if p.text == "QUYẾT ĐỊNH"]
+        self.assertEqual([p.alignment for p in titles], [WD_ALIGN_PARAGRAPH.CENTER] * 2)
+        header, villages, footer = doc.tables
+        self.assertIn("ỦY BAN NHÂN DÂN", header.cell(0, 0).text)
+        self.assertIn("Số: 708 /QĐ-UBND", header.cell(0, 0).text)
+        self.assertIn("Hưng Yên, ngày 11 tháng 4 năm 2007", header.cell(0, 1).text)
+        # Danh sách xếp cột (List-Group): không viền, lùi vào như bản gốc
+        self.assertIn('w:val="nil"', villages._tbl.xml)
+        self.assertIn("w:tblInd", villages._tbl.xml)
+        self.assertEqual(villages.cell(1, 2).text, "huyện Khoái Châu")
+        # Nơi nhận bên trái, chữ ký bên phải; mục "- ..." không thêm dấu đầu dòng
+        self.assertIn("Nơi nhận:", footer.cell(0, 0).text)
+        self.assertIn("- Như điều 3", footer.cell(0, 0).text)
+        self.assertNotIn("List Bullet", footer._tbl.xml + doc.element.xml)
+        right = footer.cell(0, 1)
+        self.assertIn("Nguyễn Bạt Khách", right.text)
+        tm = next(r for p in right.paragraphs for r in p.runs if r.text.startswith("TM."))
+        self.assertTrue(tm.bold)
+
+    def test_pdf_uses_one_font_family_and_no_page_marks(self):
+        import pymupdf
+
+        from app.pipeline.export import export
+
+        pdf = pymupdf.open("pdf", export([p["html"] for p in self.result()["pages"]], "pdf"))
+        text = "".join(page.get_text() for page in pdf)
+        self.assertNotIn("01 01", text)
+        self.assertIn("huyện Khoái Châu", text)
+        fonts = {s["font"] for page in pdf for b in page.get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]}
+        # Một họ phông (thường / đậm / nghiêng), không lẫn phông thay thế cho chữ thiếu (vd Noto Serif)
+        self.assertEqual(len({f[:8] for f in fonts}), 1, fonts)
+
+    def test_fonts_without_vietnamese_letters_are_skipped(self):
+        from app.pipeline import export as ex
+
+        with mock.patch.object(ex, "covers_vietnamese", side_effect=lambda files: "good" in files[0]), \
+                mock.patch.object(ex, "family_fonts", return_value=["good-r", "good-b", "good-i", "good-bi"]), \
+                mock.patch("os.path.isfile", return_value=True):
+            self.assertEqual(ex.find_fonts(("bad-r",), "/fonts")[0], "good-r")
+        with mock.patch.object(ex, "covers_vietnamese", return_value=False), mock.patch.object(ex, "family_fonts", return_value=None):
+            self.assertIsNone(ex.find_fonts())                         # không bộ nào đủ: dùng Charis SIL có sẵn
+
+
+def _page_b64(width=1000, height=1414):
+    """Ảnh trang giả: con dấu đỏ ở vùng 588-760 x 302-426, chữ ký xanh ở 760-920 x 340-390 (thang 0-1000)."""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (width, height), "white")
+    d = ImageDraw.Draw(img)
+    sx, sy = width / 1000, height / 1000
+    d.ellipse((600 * sx, 305 * sy, 750 * sx, 420 * sy), outline=(210, 40, 40), width=8)
+    d.text((610 * sx, 310 * sy), "PHO CHU TICH", fill=(20, 20, 20))           # chữ đen nằm dưới con dấu
+    d.line((770 * sx, 380 * sy, 910 * sx, 350 * sy), fill=(30, 50, 200), width=6)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+class PageImages(unittest.TestCase):
+    def test_image_blocks_are_kept_without_their_description_text(self):
+        from app.pipeline.layout import blocks_html, layout_text, parse_layout
+
+        blocks = parse_layout(H31_PAGE2)
+        images = [b for b in blocks if b["type"] == "image"]
+        self.assertEqual([b["bbox"] for b in images], [[588, 302, 760, 426], [760, 340, 920, 390]])
+        self.assertEqual(images[0]["alt"], "Con dấu")
+        self.assertEqual(images[1]["alt"], "Chữ ký")              # <img> trong khối Text cũng thành khối ảnh
+        self.assertNotIn("Con dấu", layout_text(blocks))           # ảnh không vào text / sửa chính tả
+        html = blocks_html(blocks)
+        self.assertIn('<img data-bbox="588 302 760 426" data-label="image" alt="Con dấu">', html)
+        self.assertEqual(blocks_html(parse_layout(html)), html)
+        # Chandra mô tả ảnh bằng chữ trong khối Image: không lọt vào văn bản
+        fig = parse_layout('<div data-bbox="1 1 50 50" data-label="Figure"><img alt="Biểu đồ"/><p>Mô tả biểu đồ</p></div><p>Chữ</p>')
+        self.assertEqual([b["type"] for b in fig], ["image", "text"])
+        self.assertNotIn("Mô tả", layout_text(fig))
+
+    def test_only_data_uri_images_are_kept(self):
+        from app.pipeline.layout import blocks_html, parse_layout
+
+        blocks = parse_layout('<img data-bbox="1 1 50 50" src="javascript:alert(1)" alt="a">'
+                              '<img data-bbox="1 1 50 50" src="data:image/png;base64,AAAA" onerror="x" alt="b">'
+                              '<img data-bbox="1 1 50 50" src="https://example.com/x.png" alt="c">')
+        self.assertEqual([b.get("src") for b in blocks], [None, "data:image/png;base64,AAAA", None])
+        html = blocks_html(blocks)
+        self.assertNotIn("javascript", html)
+        self.assertNotIn("onerror", html)
+        self.assertNotIn("example.com", html)
+
+    def test_images_are_cropped_from_the_page_when_ocr_runs(self):
+        from PIL import Image
+
+        from app.pipeline.images import crop_images
+        from app.pipeline.layout import parse_layout
+
+        blocks = parse_layout(H31_PAGE2)
+        self.assertEqual(crop_images(_page_b64(), blocks), 2)
+        seal = next(b for b in blocks if b["type"] == "image")
+        self.assertTrue(seal["src"].startswith("data:image/jpeg;base64,"))
+        img = Image.open(io.BytesIO(base64.b64decode(seal["src"].split(",", 1)[1])))
+        self.assertAlmostEqual(img.width, 172 + 8, delta=3)        # bbox 588-760 trên ảnh rộng 1000 px, chừa 4 px mỗi bên
+        self.assertEqual(crop_images(_page_b64(), blocks), 0)      # đã có ảnh: không cắt lại
+
+    def _official_with_images(self):
+        from app.pipeline.images import crop_images
+        from app.pipeline.layout import layout_text, parse_layout
+
+        pages = []
+        for n, raw in enumerate((H31_PAGE1, H31_PAGE2), start=1):
+            layout = parse_layout(raw)
+            crop_images(_page_b64(), layout)
+            text = layout_text(layout)
+            pages.append({**flow.new_page(n), "layout": layout, "raw_text": text, "text": text})
+        result = flow.finalize(pages, Settings(), 1)
+        self.assertIn('src="data:image/jpeg;base64,', result["pages"][1]["html"])
+        return [p["html"] for p in result["pages"]]
+
+    def test_docx_places_the_seal_over_the_signer_title(self):
+        from docx import Document
+
+        from app.pipeline.export import export
+
+        doc = Document(io.BytesIO(export(self._official_with_images(), "docx")))
+        footer = doc.tables[-1]
+        xml = footer._tbl.xml
+        self.assertEqual(xml.count("<wp:anchor"), 1)             # con dấu: ảnh nổi đè lên chức vụ
+        self.assertEqual(xml.count("<wp:inline"), 1)             # chữ ký: ảnh trong dòng, lùi vào theo bbox
+        self.assertIn('relativeFrom="page"', xml)
+        self.assertIn(f"<wp:posOffset>{int(588 / 1000 * 210 * 36000)}</wp:posOffset>", xml)
+        anchor_para = next(p for p in footer.cell(0, 1).paragraphs if "<wp:anchor" in p._p.xml)
+        self.assertIn("TM. ỦY BAN NHÂN DÂN TỈNH", anchor_para.text)
+
+    def test_pdf_places_the_seal_with_transparent_paper(self):
+        import pymupdf
+
+        from app.pipeline.export import export
+
+        pdf = pymupdf.open("pdf", export(self._official_with_images(), "pdf"))
+        page = pdf[-1]
+        images = page.get_images(full=True)
+        self.assertEqual(len(images), 2)
+        seal = next(i for i in images if i[1])                      # có smask: nền trong suốt
+        rect = page.get_image_rects(seal[0])[0]
+        self.assertAlmostEqual(rect.x0, 588 / 1000 * 595.3, delta=2)  # đúng vị trí ngang như bản gốc
+        title = page.search_for("PHÓ CHỦ TỊCH")[0]
+        self.assertLess(rect.y0, title.y1 + 40)                      # nằm ngay vùng chức vụ người ký
+        # Chữ đen nằm dưới con dấu trong ảnh cắt không bị in lại (chỉ giữ mực màu)
+        self.assertEqual(page.get_text().count("PHO CHU TICH"), 0)
 
 
 if __name__ == "__main__":
