@@ -73,6 +73,19 @@ class Settings:
     log_full_output: bool = True
     # Phông cho file PDF xuất ra: thường, đậm, nghiêng, đậm nghiêng (trống = tự tìm Times New Roman / Liberation Serif / DejaVu Serif)
     pdf_font_files: tuple = ()
+    # Thư mục phông cho PDF theo họ phông nhận được: <dir>/<họ>/<kiểu>/*.ttf (vd data/fonts của font-detector)
+    pdf_font_dir: str = ""
+    # Nhận diện phông chữ (model font-detector): thư mục font-detector, checkpoint; trống = tắt
+    font_detector_dir: str = ""
+    font_detect_ckpt: str = ""
+    font_detect_device: str = ""      # "cpu", "cuda"; trống = tự chọn
+    font_detect_min_confidence: float = 0.5
+    # Cắt ảnh (con dấu, chữ ký, hình) từ trang theo bbox, giữ trong HTML để xuất Word / PDF
+    image_crops: bool = True
+    # Nhận văn bản hành chính (NĐ 30/2020) và áp thể thức khi xuất Word / PDF
+    vbhc_detect: bool = True
+    # Cỡ chữ phần nội dung văn bản hành chính: 13 / 14; 0 = theo cỡ ước lượng từ bản scan (không có thì 14)
+    vbhc_body_size: float = 0
     ocr_concurrency: int = 4
 
     # Speech-to-text: PhoWhisper (vLLM)
@@ -117,6 +130,9 @@ class Settings:
     dictionary_dir: str = str(ROOT / "data" / "dictionaries")
     dictionaries: tuple = ("hongocduc", "tudientv", "wiktionary")
     extra_words_file: str = ""
+    # Từ điển tiếng Anh (thư mục trong DICTIONARY_DIR, file words.txt mỗi dòng một từ): từ tiếng Anh không bị báo là
+    # từ lạ, không bị "sửa" sang tiếng Việt. Trống = tắt
+    english_dictionary: str = "english"
     replacements_file: str = ""
 
     unknown_report: bool = True
@@ -189,6 +205,14 @@ def load_settings() -> Settings:
         chandra_html_retries=max(0, _int("CHANDRA_HTML_RETRIES", d.chandra_html_retries)),
         log_full_output=_bool("LOG_FULL_OUTPUT", d.log_full_output),
         pdf_font_files=tuple(f.strip() for f in _str("PDF_FONT_FILES").split(",") if f.strip()),
+        pdf_font_dir=_path("PDF_FONT_DIR"),
+        font_detector_dir=_path("FONT_DETECTOR_DIR"),
+        font_detect_ckpt=_path("FONT_DETECT_CKPT"),
+        font_detect_device=_str("FONT_DETECT_DEVICE"),
+        font_detect_min_confidence=_float("FONT_DETECT_MIN_CONFIDENCE", d.font_detect_min_confidence),
+        image_crops=_bool("IMAGE_CROPS", d.image_crops),
+        vbhc_detect=_bool("VBHC_DETECT", d.vbhc_detect),
+        vbhc_body_size=_float("VBHC_BODY_SIZE", d.vbhc_body_size),
         ocr_concurrency=max(1, _int("OCR_CONCURRENCY", d.ocr_concurrency)),
         phowhisper_url=_str("PHOWHISPER_URL", d.phowhisper_url),
         phowhisper_model=_str("PHOWHISPER_MODEL", d.phowhisper_model),
@@ -224,6 +248,7 @@ def load_settings() -> Settings:
         dictionary_dir=_path("DICTIONARY_DIR", d.dictionary_dir),
         dictionaries=_list("DICTIONARIES", ",".join(d.dictionaries)),
         extra_words_file=_path("EXTRA_WORDS_FILE"),
+        english_dictionary=_str("ENGLISH_DICTIONARY", d.english_dictionary).lower(),
         replacements_file=_path("REPLACEMENTS_FILE"),
         unknown_report=_bool("UNKNOWN_REPORT", d.unknown_report),
         unknown_include=include,

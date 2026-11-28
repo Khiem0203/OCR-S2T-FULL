@@ -55,10 +55,17 @@ def read_dictionary_file(path: Path):
                 yield line
 
 
+# Đuôi biến đổi của từ tiếng Anh: từ điển chỉ có dạng gốc ("document"), văn bản có "documents", "documented"...
+_EN_SUFFIXES = (("ies", "y"), ("ied", "y"), ("ier", "y"), ("iest", "y"), ("ily", "y"), ("es", ""), ("s", ""), ("ed", ""),
+                ("ed", "e"), ("ing", ""), ("ing", "e"), ("er", ""), ("er", "e"), ("est", ""), ("est", "e"), ("ly", ""),
+                ("ness", ""), ("ment", ""), ("ments", ""), ("able", ""), ("al", ""))
+
+
 class Lexicon:
-    """Âm tiết và cặp âm tiết liền nhau lấy từ từ điển."""
+    """Âm tiết và cặp âm tiết liền nhau lấy từ từ điển; kèm danh sách từ tiếng Anh (nếu có) để không báo / không sửa."""
 
     def __init__(self, entries=(), source: str = "custom"):
+        self.english: set[str] = set()
         self.freq: Counter = Counter()
         self.bigrams: set[tuple[str, str]] = set()
         self.sources: dict[str, int] = {}
@@ -81,8 +88,33 @@ class Lexicon:
         self._cache.clear()
         return usable
 
+    def add_english(self, words) -> int:
+        """Thêm từ tiếng Anh (dạng gốc, mỗi mục một từ); trả số từ mới."""
+        before = len(self.english)
+        self.english.update(w for w in (norm(x).strip() for x in words) if w.isascii() and w.isalpha())
+        return len(self.english) - before
+
+    def is_english(self, word: str) -> bool:
+        """Từ tiếng Anh: có trong từ điển, hoặc bỏ đuôi biến đổi (-s, -es, -ed, -ing, -er, -ly...) thì có."""
+        w = norm(word)
+        if not self.english or not w.isascii() or len(w) < 2:
+            return False
+        # Trùng âm tiết tiếng Việt khi bỏ dấu ("tren" = "trên", "the" = "thể"): coi là tiếng Việt thiếu dấu, để vẫn sửa / báo
+        if w in self._ensure_index():
+            return False
+        if w in self.english:
+            return True
+        for suffix, repl in _EN_SUFFIXES:
+            if w.endswith(suffix) and len(w) - len(suffix) >= 2:
+                stem = w[: -len(suffix)] + repl
+                # "stopped" -> "stop": phụ âm cuối nhân đôi
+                if stem in self.english or (len(stem) > 2 and stem[-1] == stem[-2] and stem[:-1] in self.english):
+                    return True
+        return False
+
     @classmethod
-    def from_dictionaries(cls, directory: str, names=("hongocduc", "tudientv", "wiktionary"), extra_words_file: str = "") -> "Lexicon":
+    def from_dictionaries(cls, directory: str, names=("hongocduc", "tudientv", "wiktionary"), extra_words_file: str = "",
+                          english: str = "") -> "Lexicon":
         lex = cls()
         for name in names:
             path = Path(directory) / name / "words.txt"
@@ -91,7 +123,14 @@ class Lexicon:
             lex.add(read_dictionary_file(path), name)
         if extra_words_file:
             lex.add(read_dictionary_file(Path(extra_words_file)), "extra")
-        log.info("lexicon ready: %d syllables, %d pairs, entries per source %s", len(lex), len(lex.bigrams), lex.sources)
+        if english:
+            path = Path(directory) / english / "words.txt"
+            if path.is_file():
+                lex.sources[english] = lex.add_english(read_dictionary_file(path))
+            else:
+                log.warning("English dictionary '%s' not found at %s; English words will be reported as unknown", english, path)
+        log.info("lexicon ready: %d syllables, %d pairs, %d English words, entries per source %s",
+                 len(lex), len(lex.bigrams), len(lex.english), lex.sources)
         return lex
 
     def _ensure_index(self) -> dict[str, list[str]]:

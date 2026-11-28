@@ -79,6 +79,9 @@ class SpellChecker:
     def _protected(self, tok: Token) -> bool:
         if len(tok.low) < 3 or not VN_WORD.fullmatch(tok.low):
             return True
+        # Từ tiếng Anh không có trong từ điển tiếng Việt ("table", "document"): không sửa sang tiếng Việt
+        if tok.low not in self.lex and self.lex.is_english(tok.low):
+            return True
         return is_acronym(tok.text)
 
     def _neighbour_forms(self, line: str, toks: list[Token], i: int, step: int) -> set[str]:

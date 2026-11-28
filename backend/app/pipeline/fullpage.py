@@ -19,7 +19,10 @@ from ..spell.checker import SpellChecker, load_replacements
 from ..spell.compare import compare_lines
 from ..spell.lexicon import Lexicon
 from ..spell.unknown import build_notice, find_unknown_words
-from .layout import layout_html, layout_text, parse_layout, text_html
+from . import vbhc
+from .fonts import get_font_service
+from .images import crop_images
+from .layout import apply_text, blocks_html, layout_text, parse_layout, text_html
 from .pages import PageSource, UnsupportedFile, jpeg_bytes, prepare_image, to_jpeg_b64
 
 log = logging.getLogger("ocr.flow")
@@ -34,14 +37,14 @@ def make_http_client() -> httpx.AsyncClient:
 
 
 @lru_cache(maxsize=4)
-def _lexicon(directory: str, names: tuple, extra_words_file: str) -> Lexicon:
-    return Lexicon.from_dictionaries(directory, names, extra_words_file)
+def _lexicon(directory: str, names: tuple, extra_words_file: str, english: str = "") -> Lexicon:
+    return Lexicon.from_dictionaries(directory, names, extra_words_file, english)
 
 
 def get_lexicon(settings: Settings) -> Lexicon | None:
     if not settings.dictionaries:
         return None
-    return _lexicon(settings.dictionary_dir, settings.dictionaries, settings.extra_words_file)
+    return _lexicon(settings.dictionary_dir, settings.dictionaries, settings.extra_words_file, settings.english_dictionary)
 
 
 def build_spell_checker(settings: Settings, http: httpx.AsyncClient, review: str | None = None) -> SpellChecker | None:
@@ -133,6 +136,12 @@ async def ocr_b64(chandra: ChandraClient, b64: str, number: int, fallback_text: 
         html, page["chandra_raw"] = await chandra.ocr_raw(b64, f"page {number}")
         page["layout"] = parse_layout(html)
         page["raw_text"] = layout_text(page["layout"])
+        await detect_fonts(settings, b64, page["layout"], number)
+        if settings.image_crops:
+            try:
+                await asyncio.to_thread(crop_images, b64, page["layout"])
+            except Exception:
+                log.exception("page %d: could not crop images", number)
     except ChandraError:
         log.warning("page %d: OCR backend failed", number)
         if settings.pdf_text_fallback and fallback_text:
@@ -144,6 +153,17 @@ async def ocr_b64(chandra: ChandraClient, b64: str, number: int, fallback_text: 
         page["source"], page["error"] = "none", "Internal error while processing page"
     page["text"] = page["raw_text"]
     return page
+
+
+async def detect_fonts(settings: Settings, b64: str, blocks: list[dict], number: int) -> None:
+    """Nhận diện phông / cỡ chữ từng khối (nếu bật FONT_DETECT_CKPT); lỗi thì bỏ qua."""
+    service = get_font_service(settings)
+    if service is None or not blocks:
+        return
+    try:
+        await asyncio.to_thread(service.annotate_b64, b64, blocks)
+    except Exception:
+        log.exception("page %d: font detection failed", number)
 
 
 async def ocr_files(image_paths: list[str], text_paths: list[str], settings: Settings, http: httpx.AsyncClient) -> list[dict]:
@@ -194,16 +214,19 @@ def finalize(pages: list[dict], settings: Settings, elapsed_ms: int, include_raw
         notice = build_notice(unknown, unknown_total)
         if notice:
             log.warning(notice)
+    # Bố cục từng trang với chữ đã sửa chính tả (bảng giữ colspan / rowspan); trang không có bố cục: mỗi đoạn một khối
+    layouts = [apply_text(p["layout"], p["text"]) if p.get("layout") else parse_layout(text_html(p["text"])) for p in pages]
+    # Văn bản hành chính: nhận theo cả tài liệu, gán vai trò từng phần (ghi trong HTML bằng data-role)
+    document = vbhc.classify(layouts) if settings.vbhc_detect else None
     out_pages, changes = [], []
-    for p in pages:
+    for p, blocks in zip(pages, layouts):
         q = dict(p)
         # Gom các dòng bị sửa
         changes.extend({"page": p["page"], **c} for c in q.pop("changes", []))
         if not include_raw:
             q.pop("raw_text", None)
-        # HTML của trang: bảng giữ nguyên cấu trúc (colspan / rowspan), chữ đã sửa chính tả
-        layout = q.pop("layout", None)
-        q["html"] = layout_html(layout, q["text"]) if layout else text_html(q["text"])
+        q.pop("layout", None)
+        q["html"] = blocks_html(blocks)
         # Đầu ra nguyên bản của Chandra (trước khi dọn HTML); null với trang không OCR
         q["chandra_raw"] = q.get("chandra_raw")
         out_pages.append(q)
@@ -217,6 +240,7 @@ def finalize(pages: list[dict], settings: Settings, elapsed_ms: int, include_raw
         "unknown_total": unknown_total,
         "notice": notice,
         "input": input_info or {"mode": "ocr", "files": [], "skipped": []},
+        "document": document,
         "elapsed_ms": elapsed_ms,
     }
 

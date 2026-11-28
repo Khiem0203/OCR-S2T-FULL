@@ -23,7 +23,9 @@ def file_response(data: bytes, fmt: str, title: str) -> Response:
 
 async def build_file(settings: Settings, pages_html: list[str], fmt: str, title: str) -> Response:
     try:
-        data = await asyncio.to_thread(export, pages_html, fmt, title, settings.pdf_font_files)
+        data = await asyncio.to_thread(export, pages_html, fmt, title, settings.pdf_font_files,
+                                       font_dir=settings.pdf_font_dir, detect=settings.vbhc_detect,
+                                       body_size=settings.vbhc_body_size)
     except Exception:
         raise HTTPException(status_code=500, detail="Could not build the file")
     return file_response(data, fmt, title)

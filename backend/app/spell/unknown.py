@@ -34,7 +34,7 @@ def find_unknown_words(
     for page in pages:
         for line in (page.get("text") or "").split("\n"):
             for tok in tokenize(line):
-                if len(tok.low) < min_len or tok.low in lexicon:
+                if len(tok.low) < min_len or tok.low in lexicon or lexicon.is_english(tok.low):
                     continue
                 kind = classify(tok.text, tok.low)
                 if kind not in include:

@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS fullpage_documents (
 ALTER TABLE fullpage_documents ADD COLUMN IF NOT EXISTS correction_count INTEGER DEFAULT 0;
 ALTER TABLE fullpage_documents ADD COLUMN IF NOT EXISTS changes JSONB DEFAULT '[]';
 ALTER TABLE fullpage_documents ADD COLUMN IF NOT EXISTS input JSONB;
+ALTER TABLE fullpage_documents ADD COLUMN IF NOT EXISTS document JSONB;
 CREATE INDEX IF NOT EXISTS fullpage_documents_document_idx ON fullpage_documents (document_id);
 CREATE TABLE IF NOT EXISTS fullpage_unknown_words (
     id          SERIAL PRIMARY KEY,
@@ -48,7 +49,7 @@ CREATE TABLE IF NOT EXISTS fullpage_corrections (
 CREATE INDEX IF NOT EXISTS fullpage_corrections_request_idx ON fullpage_corrections (request_id);
 """
 
-_SUMMARY = "request_id, document_id, s3_path, page_count, correction_count, unknown_count, notice, input, created_at"
+_SUMMARY = "request_id, document_id, s3_path, page_count, correction_count, unknown_count, notice, input, document, created_at"
 _SUMMARY_KEYS = [c.strip() for c in _SUMMARY.split(",")]
 
 
@@ -79,13 +80,15 @@ def save_result(settings: Settings, request_id: str, s3_path: str, document_id, 
             cur.execute(
                 """
                 INSERT INTO fullpage_documents
-                    (request_id, document_id, s3_path, page_count, text, pages, unknown_count, notice, correction_count, changes, input)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (request_id, document_id, s3_path, page_count, text, pages, unknown_count, notice, correction_count, changes, input,
+                     document)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (request_id) DO UPDATE SET
                     document_id = EXCLUDED.document_id, s3_path = EXCLUDED.s3_path,
                     page_count = EXCLUDED.page_count, text = EXCLUDED.text, pages = EXCLUDED.pages,
                     unknown_count = EXCLUDED.unknown_count, notice = EXCLUDED.notice,
-                    correction_count = EXCLUDED.correction_count, changes = EXCLUDED.changes, input = EXCLUDED.input
+                    correction_count = EXCLUDED.correction_count, changes = EXCLUDED.changes, input = EXCLUDED.input,
+                    document = EXCLUDED.document
                 """,
                 (
                     request_id,
@@ -99,6 +102,7 @@ def save_result(settings: Settings, request_id: str, s3_path: str, document_id, 
                     result.get("correction_total", 0),
                     Json(result.get("changes", [])),
                     Json(result.get("input")),
+                    Json(result.get("document")),
                 ),
             )
             cur.execute("DELETE FROM fullpage_unknown_words WHERE request_id = %s", (request_id,))
