@@ -273,13 +273,65 @@ Kết quả của `/api/ocr-fullpage/sync` và `/api/spellcheck` cũng có `chan
 
 `POST /api/export/docx` hoặc `/api/export/pdf` với `{"title": "...", "pages": [pages[].html ...]}` trả về file dựng lại văn bản;
 `GET /api/documents/{request_id}/export?format=docx|pdf` làm như vậy với tài liệu đã lưu. Giữ bảng (ô gộp, hàng tiêu đề),
-chữ in hoa, đậm / nghiêng / gạch chân, chỉ số trên / dưới, căn lề, tiêu đề, danh sách; mỗi trang gốc một trang; A4, Times New Roman 13.
-`.docx` dựng bằng python-docx, `.pdf` bằng PyMuPDF (không cần LibreOffice). Định dạng lấy từ HTML của Chandra (`<b>`, `<i>`,
+chữ in hoa, đậm / nghiêng / gạch chân, chỉ số trên / dưới, căn lề, tiêu đề, danh sách; mỗi trang gốc một trang; A4.
+Văn bản hành chính trình bày theo Nghị định 30/2020/NĐ-CP (xem mục dưới); văn bản khác dùng phông / cỡ chữ nhận được,
+không có thì Times New Roman 13.
+`.docx` dựng bằng python-docx, `.pdf` bằng PyMuPDF (không cần LibreOffice). Bảng HTML của MuPDF có khe giữa các ô
+(không có `border-collapse`, viền đứt đoạn), nên bảng có viền trong PDF được tự dàn: đo chiều cao từng ô, đặt từng ô vào
+khung của nó và tự kẻ viền liền nét; ô gộp hàng / cột giữ đúng, bảng dài sang trang giữa hai hàng. Định dạng lấy từ HTML của Chandra (`<b>`, `<i>`,
 `text-align`...) và từ file Word tải lên; chữ đã sửa chính tả vẫn giữ định dạng của chữ gốc.
 
 PDF cần phông TTF có dấu tiếng Việt, tự tìm theo thứ tự: Times New Roman (`ttf-mscorefonts-installer`), Liberation Serif
 (`fonts-liberation`), DejaVu Serif, Noto Serif trong `/usr/share/fonts/truetype/`. Muốn chỉ định thì đặt `PDF_FONT_FILES` trong `.env`
 (4 file cách nhau dấu phẩy: thường, đậm, nghiêng, đậm nghiêng). Không có phông nào thì dùng Charis SIL có sẵn trong PyMuPDF.
+Thứ tự tìm: `PDF_FONT_FILES`, rồi Times New Roman trong `PDF_FONT_DIR` (`<dir>/times_new_roman/<regular|bold|italic|bold_italic>/`,
+vd `data/fonts` của font-detector), rồi phông hệ thống. Bộ phông **thiếu chữ tiếng Việt có dấu thì bị bỏ qua** (Liberation Serif bản cũ
+thiếu Ư, Ủ, ộ, ự...: PDF sẽ lấy các chữ đó từ phông khác, trong một từ lẫn hai kiểu chữ).
+
+## Văn bản hành chính (Nghị định 30/2020/NĐ-CP)
+
+Sau khi OCR và sửa chính tả, `app/pipeline/vbhc.py` nhận loại tài liệu theo **cả tài liệu** (không dùng model):
+chấm điểm các thành phần bắt buộc (quốc hiệu, tiêu ngữ, "Số: .../...-...", "..., ngày ... tháng ... năm ...", tên loại,
+"Nơi nhận:", TM. / KT. / TL. ...), so khớp trên chữ đã bỏ dấu nên OCR sai dấu vẫn nhận được.
+
+- Nhận 28 loại văn bản có tên loại (Nghị quyết cá biệt, Quyết định cá biệt, Chỉ thị, Quy chế, Quy định, Thông cáo, Thông báo,
+  Hướng dẫn, Chương trình, Kế hoạch, Phương án, Đề án, Dự án, Báo cáo, Biên bản, Tờ trình, Hợp đồng, Công điện, Bản ghi nhớ,
+  Bản thỏa thuận, Giấy ủy quyền, Giấy mời, Giấy giới thiệu, Giấy nghỉ phép, Phiếu gửi, Phiếu chuyển, Phiếu báo, Thư công)
+  và Công văn (không có tên loại, nhận qua "V/v"). Văn bản của Đảng nhận riêng.
+- Kết quả: `document` trong kết quả, lưu cột `document` trong `fullpage_documents`; vai trò từng thành phần ghi trong `html`
+  bằng `<span data-role>` (API.md, B.4).
+- Khi xuất Word / PDF: Times New Roman, cỡ chữ / đậm / nghiêng / in hoa từng thành phần theo Nghị định 30, nội dung căn đều,
+  lùi đầu dòng 1,27 cm; phần đầu (cơ quan / quốc hiệu) và phần cuối (nơi nhận / chữ ký) thành bảng 2 cột không viền.
+  HTML cũ chưa có vai trò thì nhận lúc xuất.
+- `VBHC_DETECT=false`: tắt; `VBHC_BODY_SIZE=13|14`: cỡ chữ nội dung (mặc định theo cỡ ước lượng từ bản scan, không có thì 14).
+
+## Ảnh trong văn bản (con dấu, chữ ký, hình)
+
+Khối `Image` / `Figure` và thẻ `<img>` của Chandra (có `data-bbox`) được giữ thành khối ảnh; lúc OCR, `app/pipeline/images.py`
+cắt ảnh từ chính ảnh trang theo bbox (thu nhỏ tối đa 900 px, JPEG) và ghi vào `html` dạng `<img src="data:image/jpeg;base64,...">`.
+Khi xuất Word / PDF: ảnh rộng theo bbox; ảnh đè lên chữ (con dấu chờm lên chức vụ) đặt nổi đúng vị trí như bản gốc, nền giấy và chữ
+đen bên dưới thành trong suốt; ảnh khác đặt vào dòng (trong bảng 2 cột lùi vào theo bbox). `IMAGE_CROPS=false` để tắt.
+Mỗi trang có ảnh nặng thêm vài chục KB (lưu trong `pages` của DB).
+
+## Nhận diện phông chữ
+
+Dùng model ResNet18 của thư mục `font-detector` (cùng cấp ocr-s2t). Mỗi khối chữ có vị trí (`data-bbox` của Chandra) được cắt
+từ ảnh trang, model chấm rồi lấy họ phông (`times_new_roman`, `arial`, `vntime`...) khi đủ tin cậy, kèm cỡ chữ ước lượng
+từ chiều cao dòng. Kết quả ghi vào `html` (`data-font`, `data-size`) và dùng khi xuất Word / PDF văn bản không phải văn bản
+hành chính (văn bản hành chính luôn dùng Times New Roman).
+
+```
+FONT_DETECTOR_DIR="/path_to/font-detector"                                   # thư mục có fontdet/
+FONT_DETECT_CKPT="/path_to/font-detector/train/runs/resnet18/best.pt"
+FONT_DETECT_DEVICE=""                 # cpu / cuda; trống = tự chọn. Card đang chạy vLLM gần hết VRAM thì đặt cpu
+FONT_DETECT_MIN_CONFIDENCE="0.5"      # dưới ngưỡng thì không ghi phông
+PDF_FONT_DIR="/path_to/font-detector/data/fonts"        # phông cho PDF theo họ phông: <dir>/<họ>/<regular|bold|italic|bold_italic>/*.ttf
+```
+
+- Chạy trong worker OCR, cần `torch`, `torchvision` trong môi trường của worker. Model nạp một lần mỗi tiến trình;
+  ResNet18 nhỏ nên CPU vẫn chạy được (vài chục ms mỗi khối).
+- `FONT_DETECT_CKPT` trống hoặc không có file thì tắt; lỗi nạp model chỉ ghi log, OCR vẫn chạy.
+- Ước lượng cỡ chữ coi mọi trang là khổ A4; trang khổ khác thì cỡ chữ lệch theo tỉ lệ.
 
 ## Speech-to-text
 
@@ -421,6 +473,12 @@ phần còn lại thành ~9 nghìn âm tiết và ~76 nghìn cặp âm tiết li
 để bắt lỗi sai dấu nhưng vẫn là từ có nghĩa (chậm hơn). Tuỳ biến: `EXTRA_WORDS_FILE` (từ riêng coi là đúng, mỗi dòng một từ),
 `REPLACEMENTS_FILE` (CSV `sai,dung` áp dụng trước; `data/spell_dict.csv` là bản lấy từ QLDD, đổi "ủy ban nhân dân" thành `UBND`
 nên không bật mặc định).
+
+**Từ điển tiếng Anh** (`data/dictionaries/english/words.txt`, ~108 nghìn từ, mỗi dòng một từ viết thường, không có định nghĩa;
+đổi từ Webster 1913 dạng CSV bằng `data/dictionaries/english/convert.py`). Từ tiếng Anh (kể cả dạng có đuôi -s, -es, -ed, -ing,
+-er, -ly...: "documents", "running") **không bị báo là từ lạ và không bị sửa** sang tiếng Việt. Từ trùng âm tiết tiếng Việt khi bỏ dấu
+("tren" = trên, "the" = thể, "can") vẫn coi là tiếng Việt thiếu dấu, để vẫn được sửa / báo như trước. Bộ từ điển này cũ nên thiếu từ
+mới (internet, email...): thêm vào `EXTRA_WORDS_FILE` nếu cần. `ENGLISH_DICTIONARY=""` để tắt.
 
 ## Triển khai
 
